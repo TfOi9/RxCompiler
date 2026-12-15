@@ -17,7 +17,11 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential
+          sudo apt-get install -y build-essential ca-certificates curl gnupg
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y clang-22
 
       - name: Set up xmake
         uses: xmake-io/github-action-setup-xmake@v1
@@ -28,11 +32,6 @@ jobs:
         run: |
           xmake f -y -P vendor/REIMU -m release -o target/reimu
           xmake -y -P vendor/REIMU
-
-      - name: Set up Rust
-        run: |
-          rustup toolchain install stable --profile minimal --target riscv32im-unknown-none-elf
-          rustup default stable
 
       - name: Run tests
         run: make test
