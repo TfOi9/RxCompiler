@@ -170,6 +170,32 @@ private:
         }
     }
 
+    void printInst(const MemCopy& inst) {
+        if (inst.bytes == 0) {
+            return;
+        }
+        if (inst.usesLibraryCall()) {
+            read(inst.dst, "a0");
+            read(inst.src, "a1");
+            out_ << "\tli a2, " << static_cast<int32_t>(inst.bytes) << '\n';
+            out_ << "\tcall memcpy\n";
+            return;
+        }
+        read(inst.dst, "t0");
+        read(inst.src, "t1");
+        uint32_t offset = 0;
+        if (inst.alignment >= 4) {
+            for (; offset + 4 <= inst.bytes; offset += 4) {
+                out_ << "\tlw t2, " << offset << "(t1)\n";
+                out_ << "\tsw t2, " << offset << "(t0)\n";
+            }
+        }
+        for (; offset < inst.bytes; offset++) {
+            out_ << "\tlbu t2, " << offset << "(t1)\n";
+            out_ << "\tsb t2, " << offset << "(t0)\n";
+        }
+    }
+
     void printInst(const Call& inst) {
         for (size_t i = 0; i < inst.arguments.size(); i++) {
             auto loc = CallLayout::argument(i);

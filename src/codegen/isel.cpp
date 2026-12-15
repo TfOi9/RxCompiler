@@ -1,4 +1,5 @@
 #include "codegen/isel.hpp"
+#include <algorithm>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -86,6 +87,12 @@ private:
     const ir::Function& source_;
     MachineFunction target_;
 
+    bool isAggregate(ir::TypeId type) const {
+        auto info = module_.types.get(type);
+        return std::holds_alternative<ir::ArrayType>(info) ||
+               std::holds_alternative<ir::NamedStructType>(info);
+    }
+
     unsigned width(ir::TypeId type) const {
         if (module_.types.isPointer(type)) {
             return 32;
@@ -133,8 +140,20 @@ private:
     }
 
     void select(const ir::Instruction& inst, const ir::Load& data) {
-        unsigned bits = width(data.type);
         VReg dest{inst.result.value()};
+        if (isAggregate(data.type)) {
+            auto object_layout = layout_.layoutOf(data.type);
+            uint32_t bytes = checkedOffset(object_layout.size);
+            FrameIndex object{target_.objects.size()};
+            target_.objects.push_back({object_layout.size, object_layout.alignment});
+            emit(FrameAddress{dest, object});
+            if (bytes > 0) {
+                unsigned align = std::min<unsigned>(data.align, object_layout.alignment);
+                emit(MemCopy{dest, operand(data.address), bytes, align});
+            }
+            return;
+        }
+        unsigned bits = width(data.type);
         VReg loaded = bits == 1 ? VReg{target_.register_count++} : dest;
         emit(Load{loaded, operand(data.address), bits == 32 ? 4u : 1u, data.align});
         if (bits == 1) {
@@ -143,6 +162,18 @@ private:
     }
 
     void select(const ir::Instruction&, const ir::Store& data) {
+        if (isAggregate(data.value.type)) {
+            if (!std::holds_alternative<ir::LocalValue>(data.value.data)) {
+                throw std::logic_error("aggregate store value must be a local value");
+            }
+            auto object_layout = layout_.layoutOf(data.value.type);
+            uint32_t bytes = checkedOffset(object_layout.size);
+            if (bytes > 0) {
+                unsigned align = std::min<unsigned>(data.align, object_layout.alignment);
+                emit(MemCopy{operand(data.address), operand(data.value), bytes, align});
+            }
+            return;
+        }
         unsigned bits = width(data.value.type);
         emit(Store{operand(data.value), operand(data.address), bits == 32 ? 4u : 1u, data.align});
     }

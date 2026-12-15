@@ -52,13 +52,24 @@ struct Store {
     unsigned alignment;
 };
 
+struct MemCopy {
+    Operand dst;
+    Operand src;
+    uint32_t bytes;
+    unsigned alignment;
+
+    bool usesLibraryCall() const {
+        return bytes > (alignment >= 4 ? 32u : 16u);
+    }
+};
+
 struct Call {
     std::optional<VReg> result;
     ir::FunctionId target;
     std::vector<Operand> arguments;
 };
 
-using Instruction = std::variant<Binary, Copy, FrameAddress, Load, Store, Call>;
+using Instruction = std::variant<Binary, Copy, FrameAddress, Load, Store, MemCopy, Call>;
 
 struct Jump {
     ir::BlockId target;

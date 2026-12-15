@@ -30,6 +30,8 @@ FrameLayout::FrameLayout(const MachineFunction& function) {
             if (const auto* call = std::get_if<Call>(&inst)) {
                 has_calls = true;
                 size_ = std::max(size_, CallLayout::stackBytes(call->arguments.size()));
+            } else if (const auto* copy = std::get_if<MemCopy>(&inst); copy && copy->usesLibraryCall()) {
+                has_calls = true;
             }
         }
     }
