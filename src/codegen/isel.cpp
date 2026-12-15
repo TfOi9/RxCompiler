@@ -1,4 +1,5 @@
 #include "codegen/isel.hpp"
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -205,8 +206,91 @@ private:
         narrow(VReg{inst.result.value()}, operand(data.value), width(data.type));
     }
 
-    void select(const ir::Instruction&, const ir::Gep&) {
-        throw std::logic_error("getelementptr requires aggregate address lowering");
+    static uint32_t checkedOffset(uint64_t value) {
+        if (value > std::numeric_limits<uint32_t>::max()) {
+            throw std::overflow_error("RV32 address offset overflow");
+        }
+        return static_cast<uint32_t>(value);
+    }
+
+    static uint32_t signExtendConstant(uint32_t value, unsigned bits) {
+        if (bits == 32) {
+            return value;
+        }
+        uint32_t sign = uint32_t{1} << (bits - 1);
+        uint32_t mask = (sign << 1) - 1;
+        value &= mask;
+        return (value & sign) ? (value | ~mask) : value;
+    }
+
+    void addScaledIndex(std::vector<Operand>& offsets, uint32_t& constant_offset, const ir::Operand& index, uint64_t stride) {
+        if (stride == 0) {
+            return;
+        }
+        uint32_t step = checkedOffset(stride);
+        unsigned bits = width(index.type);
+        if (const auto* imm = std::get_if<ir::Immediate>(&index.data)) {
+            uint32_t value = signExtendConstant(imm->bits, bits);
+            constant_offset += value * step;
+            return;
+        }
+        Operand scaled = signExtend(operand(index), bits);
+        if (step != 1) {
+            if ((step & (step - 1)) == 0) {
+                uint32_t shift = 0;
+                while ((uint32_t{1} << shift) < step) {
+                    shift++;
+                }
+                scaled = temporary(BinaryOp::Sll, scaled, shift);
+            } else {
+                scaled = temporary(BinaryOp::Mul, scaled, step);
+            }
+        }
+        offsets.push_back(scaled);
+    }
+
+    void select(const ir::Instruction& inst, const ir::Gep& data) {
+        VReg dest{inst.result.value()};
+        Operand current = operand(data.base);
+        if (data.indices.empty()) {
+            emit(Copy{dest, current});
+            return;
+        }
+        std::vector<Operand> offsets;
+        uint32_t constant_offset = 0;
+        auto base_layout = layout_.layoutOf(data.type);
+        addScaledIndex(offsets, constant_offset, data.indices.front(), base_layout.size);
+        ir::TypeId current_type = data.type;
+        for (size_t i = 1; i < data.indices.size(); i++) {
+            auto type = module_.types.get(current_type);
+            if (const auto* array = std::get_if<ir::ArrayType>(&type)) {
+                auto array_layout = layout_.layoutOf(current_type);
+                addScaledIndex(offsets, constant_offset, data.indices[i], array_layout.array_stride.value());
+                current_type = array->element;
+            } else if (const auto* named = std::get_if<ir::NamedStructType>(&type)) {
+                const auto* imm = std::get_if<ir::Immediate>(&data.indices[i].data);
+                if (!imm) {
+                    throw std::logic_error("getelementptr struct index must be constant");
+                }
+                auto struct_layout = layout_.layoutOf(current_type);
+                const auto& fields = module_.structs.at(named->id).fields.value();
+                constant_offset += checkedOffset(struct_layout.field_offsets.at(imm->bits));
+                current_type = fields.at(imm->bits);
+            } else {
+                throw std::logic_error("getelementptr cannot index scalar type");
+            }
+        }
+        if (constant_offset != 0) {
+            offsets.push_back(constant_offset);
+        }
+        if (offsets.empty()) {
+            emit(Copy{dest, current});
+            return;
+        }
+        for (size_t i = 0; i + 1 < offsets.size(); i++) {
+            current = temporary(BinaryOp::Add, current, offsets[i]);
+        }
+        emit(Binary{BinaryOp::Add, dest, current, offsets.back()});
     }
 
     void select(const ir::Instruction& inst, const ir::Call& data) {
