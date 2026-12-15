@@ -1,3 +1,4 @@
+#include "codegen/rv32_backend.hpp"
 #include "frontend/parser.hpp"
 #include "ir/module_lowering.hpp"
 #include "ir/printer.hpp"
@@ -7,7 +8,12 @@
 #include <iostream>
 #include <string>
 
-int main() {
+int main(int argc, char** argv) {
+    bool emit_asm = argc == 2 && std::string(argv[1]) == "--emit-asm";
+    if (argc != 1 && !emit_asm) {
+        std::cerr << "usage: rx_compiler [--emit-asm]\n";
+        return 1;
+    }
     std::string code, line;
     while (std::getline(std::cin, line)) {
         code += line + '\n';
@@ -23,6 +29,7 @@ int main() {
     if (!result.success) {
         return 1;
     }
+    const char* stage = "IR lowering";
     try {
         ir::IrBuilder::requireIr(result.model != nullptr, "semantic analysis produced no model");
         ir::Module module;
@@ -43,9 +50,14 @@ int main() {
             }
             return 1;
         }
-        ir::IrPrinter(module, std::cout).print();
+        if (emit_asm) {
+            stage = "RV32 code generation";
+            codegen::emitRv32Assembly(module, std::cout);
+        } else {
+            ir::IrPrinter(module, std::cout).print();
+        }
     } catch (const std::exception& error) {
-        std::cerr << "IR lowering error: " << error.what() << '\n';
+        std::cerr << stage << " error: " << error.what() << '\n';
         return 1;
     }
     return 0;
