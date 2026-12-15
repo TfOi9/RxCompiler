@@ -44,14 +44,6 @@ Terminator terminator(const ir::CondBr& br) {
     return Branch{operand(br.condition), br.yes, br.no};
 }
 
-Terminator terminator(const ir::Ret& ret) {
-    Return result;
-    if (ret.value) {
-        result.value = operand(*ret.value);
-    }
-    return result;
-}
-
 Terminator terminator(const ir::Unreachable&) {
     return Unreachable{};
 }
@@ -63,20 +55,34 @@ public:
         target_{function.id, function.value_types.size(), {}, {}, {}} {}
 
     MachineFunction run() {
-        if (source_.signature.return_type != module_.types.none()) {
+        bool external = isExternal(source_);
+        if (isAggregate(source_.signature.return_type)) {
+            if (external) {
+                throw std::logic_error("external functions cannot return aggregate values");
+            }
+            sret_ = VReg{target_.register_count++};
+            target_.parameters.push_back(*sret_);
+        } else if (source_.signature.return_type != module_.types.none()) {
             width(source_.signature.return_type);
         }
         for (const auto& parameter: source_.parameters) {
-            width(parameter.type);
+            if (isAggregate(parameter.type)) {
+                if (external) {
+                    throw std::logic_error("external functions cannot accept aggregate parameters");
+                }
+            } else {
+                width(parameter.type);
+            }
             target_.parameters.push_back(VReg{parameter.value});
         }
         for (const auto& block: source_.blocks) {
-            target_.blocks.push_back({block.id, {}, std::visit([](const auto& br) {
-                return terminator(br);
-            }, block.terminator.value())});
+            target_.blocks.push_back({block.id, {}, Unreachable{}});
             for (const auto& inst: block.instructions) {
                 std::visit([&](const auto& data) { select(inst, data); }, inst.data);
             }
+            target_.blocks.back().terminator = std::visit([&](const auto& term) {
+                return selectTerminator(term);
+            }, block.terminator.value());
         }
         return std::move(target_);
     }
@@ -86,6 +92,11 @@ private:
     ir::TargetLayout& layout_;
     const ir::Function& source_;
     MachineFunction target_;
+    std::optional<VReg> sret_;
+
+    static bool isExternal(const ir::Function& function) {
+        return function.linkage == ir::Linkage::External || function.form == ir::FunctionForm::Declaration;
+    }
 
     bool isAggregate(ir::TypeId type) const {
         auto info = module_.types.get(type);
@@ -324,15 +335,69 @@ private:
         emit(Binary{BinaryOp::Add, dest, current, offsets.back()});
     }
 
+    Terminator selectTerminator(const ir::Br& br) {
+        return terminator(br);
+    }
+
+    Terminator selectTerminator(const ir::CondBr& br) {
+        return terminator(br);
+    }
+
+    Terminator selectTerminator(const ir::Unreachable& unreach) {
+        return terminator(unreach);
+    }
+
+    Terminator selectTerminator(const ir::Ret& ret) {
+        if (sret_) {
+            if (!ret.value || !std::holds_alternative<ir::LocalValue>(ret.value->data)) {
+                throw std::logic_error("aggregate return value must be a local value");
+            }
+            auto object_layout = layout_.layoutOf(ret.value->type);
+            uint32_t bytes = checkedOffset(object_layout.size);
+            if (bytes > 0) {
+                emit(MemCopy{*sret_, operand(*ret.value), bytes, object_layout.alignment});
+            }
+            return Return{std::nullopt};
+        }
+        Return result;
+        if (ret.value) {
+            result.value = operand(*ret.value);
+        }
+        return result;
+    }
+
     void select(const ir::Instruction& inst, const ir::Call& data) {
+        const auto& callee = module_.functions.at(data.func);
+        bool external = isExternal(callee);
         Call call;
         call.target = data.func;
-        if (inst.result) {
-            width(source_.value_types.at(*inst.result));
+        ir::TypeId return_type = callee.signature.return_type;
+        if (isAggregate(return_type)) {
+            if (external) {
+                throw std::logic_error("external functions cannot return aggregate values");
+            }
+            auto object_layout = layout_.layoutOf(return_type);
+            checkedOffset(object_layout.size);
+            FrameIndex object{target_.objects.size()};
+            target_.objects.push_back({object_layout.size, object_layout.alignment});
+            VReg dest = inst.result ? VReg{*inst.result} : VReg{target_.register_count++};
+            emit(FrameAddress{dest, object});
+            call.arguments.push_back(dest);
+        } else if (inst.result) {
+            width(return_type);
             call.result = VReg{*inst.result};
         }
         for (const auto& arg: data.args) {
-            width(arg.type);
+            if (isAggregate(arg.type)) {
+                if (external) {
+                    throw std::logic_error("external functions cannot accept aggregate arguments");
+                }
+                if (!std::holds_alternative<ir::LocalValue>(arg.data)) {
+                    throw std::logic_error("aggregate call argument must be a local value");
+                }
+            } else {
+                width(arg.type);
+            }
             call.arguments.push_back(operand(arg));
         }
         emit(std::move(call));
