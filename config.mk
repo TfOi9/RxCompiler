@@ -1,9 +1,9 @@
 # Compiler commands used by make test.
 
-# Run the official LLVM IR tests by default.
+# Run the official RV32 codegen tests by default.
 # Override FILTER and STAGE on the command line to select another suite.
 FILTER ?= official:codegen
-STAGE ?= ir
+STAGE ?= codegen
 
 # Optional: build your compiler once before testing. Leave empty if prebuilt.
 # Use pre-generated RV32 assembly: the OJ C++ build environment need not have Clang.
@@ -16,8 +16,8 @@ SEMANTIC = ./build/cpp/rx_compiler < {source}
 # Required for IR tests: write RV32 LLVM IR to {output} (.ll).
 IR = ./build/cpp/rx_compiler < {source} > {output}
 
-# Reserved for the student-implemented assembly backend.
-CODEGEN =
+# Required for codegen/optimization tests: write RV32IM assembly to {output} (.s).
+CODEGEN = ./build/cpp/rx_compiler --emit-asm < {source} > {output}
 
 # Required alongside IR/CODEGEN: run RV32IM assembly with the BUILD runtime.
 # Keep program output separate from simulator messages and cycle profiles.
