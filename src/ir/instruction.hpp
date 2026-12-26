@@ -14,8 +14,9 @@ struct LocalValue {
     FunctionId func;
 };
 struct NullPointer {};
+struct Undef {};
 
-using OperandData = std::variant<Immediate, LocalValue, NullPointer>;
+using OperandData = std::variant<Immediate, LocalValue, NullPointer, Undef>;
 
 struct Operand {
     TypeId type;
@@ -72,8 +73,16 @@ struct Call {
     FunctionId func;
     std::vector<Operand> args;
 };
+struct PhiIncoming {
+    Operand value;
+    BlockId block;
+};
+struct Phi {
+    TypeId type;
+    std::vector<PhiIncoming> incoming;
+};
 
-using InstructionData = std::variant<Alloca, Load, Store, Binary, ICmp, ZExt, Trunc, Gep, Call>;
+using InstructionData = std::variant<Alloca, Load, Store, Binary, ICmp, ZExt, Trunc, Gep, Call, Phi>;
 
 struct Instruction {
     std::optional<ValueId> result;

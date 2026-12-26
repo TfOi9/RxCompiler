@@ -90,8 +90,12 @@ void IrBuilder::validateOperand(const Operand& operand, const Function& func) co
         } else if (operand.type == module_.types.i8()) {
             requireIr(imm->bits <= 0xFFu, "i8 constant is out of range");
         }
-    } else {
+    } else if (std::holds_alternative<NullPointer>(operand.data)) {
         requireIr(operand.type == module_.types.ptr(), "null has non-pointer type");
+    } else if (std::holds_alternative<Undef>(operand.data)) {
+        requireIr(operand.type != module_.types.none() && isSized(operand.type), "undef requires a sized non-void type");
+    } else {
+        requireIr(false, "unknown operand kind");
     }
 }
 
@@ -223,6 +227,16 @@ bool IrBuilder::hasInsertionPoint() const {
     return !func.blocks[*current_block_].terminator.has_value();
 }
 
+BlockId IrBuilder::currentBlock() const {
+    requireIr(current_function_.has_value(), "current function is empty");
+    requireIr(current_block_.has_value(), "current block is empty");
+    requireIr(*current_function_ < module_.functions.size(), "current function out of range");
+    const auto& func = module_.functions[*current_function_];
+    requireIr(func.form == FunctionForm::Definition, "current function is a declaration");
+    requireIr(*current_block_ < func.blocks.size(), "current block out of range");
+    return *current_block_;
+}
+
 Operand IrBuilder::parameter(FunctionId function, size_t index) const {
     requireIr(function < module_.functions.size(), "current function out of range");
     const auto& func = module_.functions[function];
@@ -251,6 +265,16 @@ Operand IrBuilder::nullPointer() const {
     return Operand{
         module_.types.ptr(),
         NullPointer{}
+    };
+}
+
+Operand IrBuilder::undefValue(TypeId type) const {
+    requireIr(module_.types.contains(type), "invalid undef type");
+    requireIr(type != module_.types.none(), "undef cannot have void type");
+    requireIr(isSized(type), "undef requires a sized type");
+    return Operand{
+        type,
+        Undef{}
     };
 }
 
@@ -486,6 +510,55 @@ std::optional<Operand> IrBuilder::emitCall(FunctionId callee, const std::vector<
         block.instructions.push_back(inst);
         return std::nullopt;
     }
+}
+
+Operand IrBuilder::emitPhi(TypeId type, const std::vector<PhiIncoming>& incoming) {
+    requireIr(module_.types.contains(type), "invalid phi type");
+    requireIr(type != module_.types.none(), "phi cannot have void type");
+    requireIr(isSized(type), "phi requires a sized type");
+    auto [func, block] = get();
+    for (const auto& edge: incoming) {
+        validateOperand(edge.value, func);
+        requireIr(edge.value.type == type, "phi incoming value type mismatch");
+        requireIr(edge.block < func.blocks.size(), "phi incoming block ID out of range");
+    }
+    auto [id, result] = newValue(func, type);
+    auto pos = block.instructions.begin();
+    while (pos != block.instructions.end() && std::holds_alternative<Phi>(pos->data)) {
+        pos++;
+    }
+    Instruction inst = {
+        id,
+        Phi{
+            type,
+            incoming
+        }
+    };
+    block.instructions.insert(pos, std::move(inst));
+    return result;
+}
+
+void IrBuilder::addPhiIncoming(Operand phi, BlockId phi_block, Operand value, BlockId predecessor) {
+    const auto* local = std::get_if<LocalValue>(&phi.data);
+    requireIr(local != nullptr, "phi target must be a local value");
+    requireIr(local->func < module_.functions.size(), "function ID out of range");
+    auto& func = module_.functions[local->func];
+    requireIr(func.form == FunctionForm::Definition, "cannot add phi incoming in a declaration");
+    requireIr(phi_block < func.blocks.size(), "phi block ID out of range");
+    requireIr(predecessor < func.blocks.size(), "phi predecessor block ID out of range");
+    validateOperand(phi, func);
+    validateOperand(value, func);
+    auto& block = func.blocks[phi_block];
+    for (auto& inst: block.instructions) {
+        if (inst.result == local->id) {
+            auto* phi_inst = std::get_if<Phi>(&inst.data);
+            requireIr(phi_inst != nullptr, "target value is not a phi instruction");
+            requireIr(value.type == phi_inst->type, "phi incoming value type mismatch");
+            phi_inst->incoming.push_back(PhiIncoming{value, predecessor});
+            return;
+        }
+    }
+    requireIr(false, "phi instruction not found in specified block");
 }
 
 void IrBuilder::emitBr(BlockId target) {

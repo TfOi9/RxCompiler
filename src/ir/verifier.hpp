@@ -43,6 +43,7 @@ private:
     std::vector<DefinitionPosition> collectDefinitionPositions(const Function& func) const;
     std::vector<std::vector<bool>> computeDominators(const FunctionGraph& graph) const;
     std::optional<IrError> checkUse(const Operand& operand, BlockId block, size_t inst_index, const FunctionGraph& graph, const std::vector<DefinitionPosition>& defs, const std::vector<std::vector<bool>>& dom) const;
+    void checkPhi(const Function& func, const BasicBlock& block, size_t inst_index, const Instruction& inst, const Phi& phi, const FunctionGraph& graph, const std::vector<DefinitionPosition>& defs, const std::vector<std::vector<bool>>& dom, std::vector<IrError>& errors) const;
     std::vector<IrError> checkFunction(const Function& func) const;
 };
 

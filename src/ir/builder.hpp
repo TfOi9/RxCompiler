@@ -28,10 +28,12 @@ public:
     void positionAtEnd(FunctionId function, BlockId block);
     void clearInsertionPoint();
     bool hasInsertionPoint() const;
+    BlockId currentBlock() const;
     Operand parameter(FunctionId function, size_t index) const;
 
     Operand constantInt(TypeId type, uint32_t bits) const;
     Operand nullPointer() const;
+    Operand undefValue(TypeId type) const;
 
     Operand emitAlloca(TypeId type, uint8_t align);
     Operand emitEntryAlloca(TypeId type, uint8_t align);
@@ -43,6 +45,8 @@ public:
     Operand emitTrunc(Operand value, TypeId target);
     Operand emitGep(TypeId src, Operand base, const std::vector<Operand>& indices);
     std::optional<Operand> emitCall(FunctionId callee, const std::vector<Operand>& args);
+    Operand emitPhi(TypeId type, const std::vector<PhiIncoming>& incoming = {});
+    void addPhiIncoming(Operand phi, BlockId phi_block, Operand value, BlockId predecessor);
 
     void emitBr(BlockId target);
     void emitCondBr(Operand condition, BlockId yes, BlockId no);

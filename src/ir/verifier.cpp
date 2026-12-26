@@ -11,6 +11,24 @@
 
 namespace ir {
 
+namespace {
+
+bool operandsEqual(const Operand& lhs, const Operand& rhs) {
+    if (lhs.type != rhs.type || lhs.data.index() != rhs.data.index()) {
+        return false;
+    }
+    if (const auto* a = std::get_if<Immediate>(&lhs.data)) {
+        return a->bits == std::get<Immediate>(rhs.data).bits;
+    }
+    if (const auto* a = std::get_if<LocalValue>(&lhs.data)) {
+        const auto& b = std::get<LocalValue>(rhs.data);
+        return a->id == b.id && a->func == b.func;
+    }
+    return true;
+}
+
+} // namespace
+
 std::vector<IrError> IrVerifier::verify() const {
     auto loop_err = checkStructLoop();
     if (!loop_err.empty()) {
@@ -267,6 +285,100 @@ std::optional<IrError> IrVerifier::checkUse(const Operand& operand, BlockId bloc
     return std::nullopt;
 }
 
+void IrVerifier::checkPhi(const Function& func, const BasicBlock& block, size_t inst_index, const Instruction& inst, const Phi& phi, const FunctionGraph& graph, const std::vector<DefinitionPosition>& defs, const std::vector<std::vector<bool>>& dom, std::vector<IrError>& errors) const {
+    if (!inst.result.has_value()) {
+        errors.push_back(IrError{
+            func.id,
+            block.id,
+            inst_index,
+            std::nullopt,
+            std::nullopt,
+            "phi instruction must produce a result"
+        });
+    }
+    if (block.id == func.blocks.front().id) {
+        errors.push_back(IrError{
+            func.id,
+            block.id,
+            inst_index,
+            inst.result,
+            std::nullopt,
+            "phi instruction is not allowed in entry block"
+        });
+    }
+    if (phi.incoming.empty()) {
+        errors.push_back(IrError{
+            func.id,
+            block.id,
+            inst_index,
+            inst.result,
+            std::nullopt,
+            "phi instruction must have at least one incoming value"
+        });
+        return;
+    }
+    std::unordered_map<BlockId, size_t> expected_preds;
+    for (BlockId pred: graph.predecessor[block.id]) {
+        expected_preds[pred]++;
+    }
+    std::unordered_map<BlockId, size_t> actual_preds;
+    std::unordered_map<BlockId, Operand> seen_values;
+    for (const auto& edge: phi.incoming) {
+        if (edge.value.type != phi.type) {
+            errors.push_back(IrError{
+                func.id,
+                block.id,
+                inst_index,
+                inst.result,
+                std::nullopt,
+                "phi incoming value type mismatch"
+            });
+        }
+        if (edge.block >= func.blocks.size()) {
+            errors.push_back(IrError{
+                func.id,
+                block.id,
+                inst_index,
+                inst.result,
+                std::nullopt,
+                "phi incoming block ID out of range"
+            });
+            continue;
+        }
+        actual_preds[edge.block]++;
+        if (auto it = seen_values.find(edge.block); it != seen_values.end()) {
+            if (!operandsEqual(it->second, edge.value)) {
+                errors.push_back(IrError{
+                    func.id,
+                    block.id,
+                    inst_index,
+                    inst.result,
+                    std::nullopt,
+                    "phi has conflicting incoming values for the same predecessor"
+                });
+            }
+        } else {
+            seen_values.emplace(edge.block, edge.value);
+        }
+        if (graph.reachable[block.id] && graph.reachable[edge.block]) {
+            auto edge_err = checkUse(edge.value, edge.block, func.blocks[edge.block].instructions.size(), graph, defs, dom);
+            if (edge_err.has_value()) {
+                errors.push_back(*edge_err);
+            }
+        }
+    }
+    if (actual_preds != expected_preds) {
+        errors.push_back(IrError{
+            func.id,
+            block.id,
+            inst_index,
+            inst.result,
+            std::nullopt,
+            "phi incoming predecessors do not match basic block predecessors"
+        });
+    }
+}
+
 std::vector<IrError> IrVerifier::checkFunction(const Function& func) const {
     std::vector<IrError> errors;
     auto graph = buildFunctionGraph(func);
@@ -285,8 +397,24 @@ std::vector<IrError> IrVerifier::checkFunction(const Function& func) const {
     auto defs = collectDefinitionPositions(func);
     auto dom = computeDominators(graph);
     for (const auto& block: func.blocks) {
+        bool seen_non_phi = false;
         for (size_t i = 0; i < block.instructions.size(); i++) {
             const auto& inst = block.instructions[i];
+            if (const auto* phi = std::get_if<Phi>(&inst.data)) {
+                if (seen_non_phi) {
+                    errors.push_back(IrError{
+                        func.id,
+                        block.id,
+                        i,
+                        inst.result,
+                        std::nullopt,
+                        "phi instructions must be grouped at the top of a basic block"
+                    });
+                }
+                checkPhi(func, block, i, inst, *phi, graph, defs, dom, errors);
+                continue;
+            }
+            seen_non_phi = true;
             if (const auto* load = std::get_if<Load>(&inst.data)) {
                 auto addr_err = checkUse(load->address, block.id, i, graph, defs, dom);
                 if (addr_err.has_value()) {

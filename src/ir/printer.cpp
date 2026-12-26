@@ -142,6 +142,8 @@ void IrPrinter::printOperandValue(const Operand& op) {
         printValueRef(local->id);
     } else if (std::holds_alternative<NullPointer>(op.data)) {
         os_ << "null";
+    } else if (std::holds_alternative<Undef>(op.data)) {
+        os_ << "undef";
     }
 }
 
@@ -222,6 +224,8 @@ void IrPrinter::printInstruction(const Instruction& inst) {
         printGep(*gep);
     } else if (const auto* call = std::get_if<Call>(&inst.data)) {
         printCall(*call);
+    } else if (const auto* phi = std::get_if<Phi>(&inst.data)) {
+        printPhi(*phi);
     }
     os_ << '\n';
 }
@@ -355,6 +359,18 @@ void IrPrinter::printCall(const Call& inst) {
         printTypedOperand(inst.args[i]);
     }
     os_ << ')';
+}
+
+void IrPrinter::printPhi(const Phi& inst) {
+    os_ << "phi ";
+    printType(inst.type);
+    for (size_t i = 0; i < inst.incoming.size(); i++) {
+        os_ << (i == 0 ? " [ " : ", [ ");
+        printOperandValue(inst.incoming[i].value);
+        os_ << ", ";
+        printBlockRef(inst.incoming[i].block);
+        os_ << " ]";
+    }
 }
 
 void IrPrinter::printTerminator(const Terminator& term) {

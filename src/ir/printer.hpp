@@ -41,6 +41,7 @@ private:
     void printTrunc(const Trunc& inst);
     void printGep(const Gep& inst);
     void printCall(const Call& inst);
+    void printPhi(const Phi& inst);
 
     void printTerminator(const Terminator& term);
     void printBr(const Br& term);

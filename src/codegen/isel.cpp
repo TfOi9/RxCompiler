@@ -1,7 +1,10 @@
 #include "codegen/isel.hpp"
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace codegen {
@@ -14,7 +17,11 @@ Operand operand(const ir::Operand& value) {
     if (auto* imm = std::get_if<ir::Immediate>(&value.data)) {
         return imm->bits;
     }
-    return uint32_t{0};
+    if (std::holds_alternative<ir::NullPointer>(value.data) ||
+        std::holds_alternative<ir::Undef>(value.data)) {
+        return uint32_t{0};
+    }
+    throw std::logic_error("unknown IR operand");
 }
 
 BinaryOp binaryOp(ir::OpCode opcode) {
@@ -84,6 +91,7 @@ public:
                 return selectTerminator(term);
             }, block.terminator.value());
         }
+        eliminatePhis();
         return std::move(target_);
     }
 
@@ -364,6 +372,148 @@ private:
             result.value = operand(*ret.value);
         }
         return result;
+    }
+
+    void select(const ir::Instruction& inst, const ir::Phi& data) {
+        if (!inst.result.has_value()) {
+            throw std::logic_error("phi instruction must produce a result");
+        }
+        if (isAggregate(data.type)) {
+            throw std::logic_error("aggregate phi requires scalar replacement");
+        }
+        width(data.type);
+    }
+
+    struct ParallelCopy {
+        VReg dst;
+        Operand src;
+    };
+
+    std::vector<Instruction> sequentializeCopies(std::vector<ParallelCopy> pending) {
+        std::vector<Instruction> result;
+        if (pending.empty()) {
+            return result;
+        }
+        std::unordered_map<size_t, size_t> src_uses;
+        for (const auto& copy: pending) {
+            if (const auto* src_reg = std::get_if<VReg>(&copy.src)) {
+                src_uses[src_reg->id]++;
+            }
+        }
+        while (!pending.empty()) {
+            auto ready = std::find_if(pending.begin(), pending.end(), [&](const ParallelCopy& copy) {
+                auto it = src_uses.find(copy.dst.id);
+                return it == src_uses.end() || it->second == 0;
+            });
+            if (ready != pending.end()) {
+                ParallelCopy copy = *ready;
+                pending.erase(ready);
+                result.push_back(Copy{copy.dst, copy.src});
+                if (const auto* src_reg = std::get_if<VReg>(&copy.src)) {
+                    src_uses[src_reg->id]--;
+                }
+                continue;
+            }
+            // Every remaining destination is read by another pending copy (pure cycle).
+            // Save one destination into a fresh temporary register to break the cycle.
+            VReg broken = pending.front().dst;
+            VReg temp{target_.register_count++};
+            result.push_back(Copy{temp, broken});
+            size_t rewritten = 0;
+            for (auto& copy: pending) {
+                if (auto* src_reg = std::get_if<VReg>(&copy.src); src_reg && src_reg->id == broken.id) {
+                    copy.src = temp;
+                    rewritten++;
+                }
+            }
+            src_uses[broken.id] = 0;
+            src_uses[temp.id] = rewritten;
+        }
+        return result;
+    }
+
+    void eliminatePhis() {
+        std::unordered_map<ir::BlockId, size_t> block_index;
+        std::unordered_map<ir::BlockId, size_t> pred_count;
+        ir::BlockId next_block_id = 0;
+        for (size_t i = 0; i < source_.blocks.size(); i++) {
+            ir::BlockId id = source_.blocks[i].id;
+            block_index.emplace(id, i);
+            next_block_id = std::max(next_block_id, id + 1);
+            const auto& term = source_.blocks[i].terminator.value();
+            if (const auto* br = std::get_if<ir::Br>(&term)) {
+                pred_count[br->target]++;
+            } else if (const auto* cond = std::get_if<ir::CondBr>(&term)) {
+                pred_count[cond->yes]++;
+                pred_count[cond->no]++;
+            }
+        }
+        std::map<std::pair<ir::BlockId, ir::BlockId>, std::vector<ParallelCopy>> edge_copies;
+        for (const auto& block: source_.blocks) {
+            for (const auto& inst: block.instructions) {
+                const auto* phi = std::get_if<ir::Phi>(&inst.data);
+                if (!phi) {
+                    break;
+                }
+                VReg dst{inst.result.value()};
+                std::unordered_set<ir::BlockId> seen_preds;
+                for (const auto& edge: phi->incoming) {
+                    if (!seen_preds.insert(edge.block).second) {
+                        continue;
+                    }
+                    Operand src = operand(edge.value);
+                    if (const auto* src_reg = std::get_if<VReg>(&src); src_reg && src_reg->id == dst.id) {
+                        continue;
+                    }
+                    edge_copies[{edge.block, block.id}].push_back(ParallelCopy{dst, src});
+                }
+            }
+        }
+        std::vector<MachineBlock> split_blocks;
+        for (auto& [edge, copies]: edge_copies) {
+            auto [pred_id, succ_id] = edge;
+            auto seq = sequentializeCopies(std::move(copies));
+            if (seq.empty()) {
+                continue;
+            }
+            MachineBlock& pred_block = target_.blocks.at(block_index.at(pred_id));
+            if (std::holds_alternative<Jump>(pred_block.terminator)) {
+                pred_block.instructions.insert(
+                    pred_block.instructions.end(),
+                    std::make_move_iterator(seq.begin()),
+                    std::make_move_iterator(seq.end())
+                );
+            } else if (auto* br = std::get_if<Branch>(&pred_block.terminator)) {
+                if (br->yes == succ_id && br->no == succ_id) {
+                    pred_block.instructions.insert(
+                        pred_block.instructions.end(),
+                        std::make_move_iterator(seq.begin()),
+                        std::make_move_iterator(seq.end())
+                    );
+                } else if (pred_count[succ_id] <= 1) {
+                    MachineBlock& succ_block = target_.blocks.at(block_index.at(succ_id));
+                    succ_block.instructions.insert(
+                        succ_block.instructions.begin(),
+                        std::make_move_iterator(seq.begin()),
+                        std::make_move_iterator(seq.end())
+                    );
+                } else {
+                    ir::BlockId split_id = next_block_id++;
+                    split_blocks.push_back(MachineBlock{split_id, std::move(seq), Jump{succ_id}});
+                    if (br->yes == succ_id) {
+                        br->yes = split_id;
+                    }
+                    if (br->no == succ_id) {
+                        br->no = split_id;
+                    }
+                }
+            } else {
+                throw std::logic_error("phi predecessor block does not branch to phi block");
+            }
+        }
+        for (auto& block: split_blocks) {
+            target_.blocks.push_back(std::move(block));
+        }
     }
 
     void select(const ir::Instruction& inst, const ir::Call& data) {
