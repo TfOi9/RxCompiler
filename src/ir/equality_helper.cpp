@@ -81,15 +81,14 @@ Operand EqualityHelper::compareRange(semantic::TyId element_type, Operand left, 
     IrBuilder::requireIr(count.type == i32, "equality range count must be usize");
     Operand zero = builder_.constantInt(i32, 0);
     Operand one = builder_.constantInt(i32, 1);
-    Operand counter = builder_.emitEntryAlloca(i32, 4);
-    builder_.emitStore(zero, counter, 4);
+    BlockId preheader = builder_.currentBlock();
     BlockId header = builder_.createBlock(helper_function_);
     BlockId body = builder_.createBlock(helper_function_);
     BlockId done = builder_.createBlock(helper_function_);
     builder_.emitBr(header);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(helper_function_, header);
-    Operand index = builder_.emitLoad(i32, counter, 4);
+    Operand index = builder_.emitPhi(i32, {PhiIncoming{zero, preheader}});
     Operand in_range = builder_.emitICmp(Predicate::Ult, index, count);
     builder_.emitCondBr(in_range, body, done);
     builder_.clearInsertionPoint();
@@ -100,8 +99,9 @@ Operand EqualityHelper::compareRange(semantic::TyId element_type, Operand left, 
     Operand equal = emitChild(element_type, lhs, rhs);
     returnFalseUnless(equal);
     Operand next = builder_.emitBinary(OpCode::Add, index, one);
-    builder_.emitStore(next, counter, 4);
+    BlockId latch = builder_.currentBlock();
     builder_.emitBr(header);
+    builder_.addPhiIncoming(index, header, next, latch);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(helper_function_, done);
     return builder_.constantInt(module_.types.i1(), 1);

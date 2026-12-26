@@ -85,15 +85,14 @@ void CloneHelper::cloneRange(semantic::TyId element_type, Operand destination, O
     IrBuilder::requireIr(count.type == i32, "clone range count must be usize");
     Operand zero = builder_.constantInt(i32, 0);
     Operand one = builder_.constantInt(i32, 1);
-    Operand counter = builder_.emitEntryAlloca(i32, 4);
-    builder_.emitStore(zero, counter, 4);
+    BlockId preheader = builder_.currentBlock();
     BlockId header = builder_.createBlock(helper_function_);
     BlockId body = builder_.createBlock(helper_function_);
     BlockId done = builder_.createBlock(helper_function_);
     builder_.emitBr(header);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(helper_function_, header);
-    Operand index = builder_.emitLoad(i32, counter, 4);
+    Operand index = builder_.emitPhi(i32, {PhiIncoming{zero, preheader}});
     Operand condition = builder_.emitICmp(Predicate::Ult, index, count);
     builder_.emitCondBr(condition, body, done);
     builder_.clearInsertionPoint();
@@ -103,8 +102,9 @@ void CloneHelper::cloneRange(semantic::TyId element_type, Operand destination, O
     Operand source_element = builder_.emitGep(storage, source, {index});
     emitChild(element_type, destination_element, source_element);
     Operand next = builder_.emitBinary(OpCode::Add, index, one);
-    builder_.emitStore(next, counter, 4);
+    BlockId latch = builder_.currentBlock();
     builder_.emitBr(header);
+    builder_.addPhiIncoming(index, header, next, latch);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(helper_function_, done);
 }

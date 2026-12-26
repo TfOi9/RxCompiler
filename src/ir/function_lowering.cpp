@@ -517,6 +517,10 @@ void FunctionLowering::storePlace(const Place& place, Operand value) {
     builder_.emitStore(value, place.address, place.alignment);
 }
 
+bool FunctionLowering::isScalarType(TypeId type) const {
+    return module_.types.isInteger(type) || module_.types.isPointer(type);
+}
+
 Place FunctionLowering::createTemporary(semantic::TyId type) {
     TypeId storage_type = types_.storageType(type);
     TypeLayout object_layout = layout_.layoutOf(storage_type);
@@ -798,23 +802,35 @@ BodyResult FunctionLowering::lowerIf(const ast::IfExpression& expression) {
     semantic::TyId result_type = body_.expressions.at(&expression).type;
     const auto& type = model_.typeContext().get(result_type);
     std::optional<Place> result_slot;
+    bool uses_phi = false;
+    std::optional<TypeId> phi_type;
     if (!std::holds_alternative<semantic::UnitTy>(type) && !std::holds_alternative<semantic::NeverTy>(type)) {
-        result_slot = createTemporary(result_type);
+        TypeId value_type = types_.valueType(result_type);
+        if (isScalarType(value_type)) {
+            uses_phi = true;
+            phi_type = value_type;
+        } else {
+            result_slot = createTemporary(result_type);
+        }
     }
     BlockId then_block = builder_.createBlock(ir_function_);
     BlockId else_block = builder_.createBlock(ir_function_);
     builder_.emitCondBr(*condition.value, then_block, else_block);
     builder_.clearInsertionPoint();
     std::optional<BlockId> merge;
+    std::vector<PhiIncoming> incoming;
     auto finishArm = [&](const BodyResult& result) {
         if (!result.reaches_end) {
             return;
         }
-        if (result_slot) {
+        if (uses_phi) {
+            IrBuilder::requireIr(result.value.has_value(), "if branch has no result value");
+            incoming.push_back(PhiIncoming{*result.value, builder_.currentBlock()});
+        } else if (result_slot) {
             IrBuilder::requireIr(result.value.has_value(), "if branch has no result value");
             storePlace(*result_slot, *result.value);
         } else {
-            IrBuilder::requireIr(!result.value.has_value(), "unit brnach has unexpected runtime value");
+            IrBuilder::requireIr(!result.value.has_value(), "unit branch has unexpected runtime value");
         }
         if (!merge) {
             merge = builder_.createBlock(ir_function_);
@@ -835,6 +851,13 @@ BodyResult FunctionLowering::lowerIf(const ast::IfExpression& expression) {
         return {false, std::nullopt};
     }
     builder_.positionAtEnd(ir_function_, *merge);
+    if (uses_phi) {
+        IrBuilder::requireIr(!incoming.empty(), "if merge has no incoming values");
+        if (incoming.size() == 1) {
+            return {true, incoming.front().value};
+        }
+        return {true, builder_.emitPhi(*phi_type, incoming)};
+    }
     if (result_slot) {
         return {true, loadPlace(*result_slot)};
     }
@@ -847,12 +870,11 @@ BodyResult FunctionLowering::lowerShortCircuit(const ast::BinaryExpression& expr
         return left;
     }
     IrBuilder::requireIr(left.value.has_value() && left.value->type == module_.types.i1(), "logical left operand must produce i1");
-    semantic::TyId result_type = body_.expressions.at(&expression).type;
-    Place result_slot = createTemporary(result_type);
-    storePlace(result_slot, *left.value);
+    BlockId left_end = builder_.currentBlock();
     BlockId rhs_block = builder_.createBlock(ir_function_);
     BlockId merge_block = builder_.createBlock(ir_function_);
-    if (expression.op == ast::BinaryOperator::LogicalAnd) {
+    bool is_and = expression.op == ast::BinaryOperator::LogicalAnd;
+    if (is_and) {
         builder_.emitCondBr(*left.value, rhs_block, merge_block);
     } else {
         builder_.emitCondBr(*left.value, merge_block, rhs_block);
@@ -860,14 +882,23 @@ BodyResult FunctionLowering::lowerShortCircuit(const ast::BinaryExpression& expr
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(ir_function_, rhs_block);
     BodyResult right = lowerExpr(*expression.rhs_operand);
+    std::optional<PhiIncoming> right_incoming;
     if (right.reaches_end) {
         IrBuilder::requireIr(right.value.has_value() && right.value->type == module_.types.i1(), "logical right operand must produce i1");
-        storePlace(result_slot, *right.value);
+        right_incoming = PhiIncoming{*right.value, builder_.currentBlock()};
         builder_.emitBr(merge_block);
         builder_.clearInsertionPoint();
     }
     builder_.positionAtEnd(ir_function_, merge_block);
-    return {true, loadPlace(result_slot)};
+    Operand short_circuit_value = builder_.constantInt(module_.types.i1(), is_and ? 0u : 1u);
+    if (!right_incoming) {
+        return {true, short_circuit_value};
+    }
+    Operand merged = builder_.emitPhi(module_.types.i1(), {
+        PhiIncoming{short_circuit_value, left_end},
+        *right_incoming
+    });
+    return {true, merged};
 }
 
 BodyResult FunctionLowering::lowerLoop(const ast::LoopExpression& expression) {
@@ -875,11 +906,19 @@ BodyResult FunctionLowering::lowerLoop(const ast::LoopExpression& expression) {
     semantic::TyId result_type = body_.expressions.at(&expression).type;
     const auto& type = model_.typeContext().get(result_type);
     std::optional<Place> slot;
+    bool uses_phi = false;
+    std::optional<TypeId> phi_type;
     if (!std::holds_alternative<semantic::UnitTy>(type) && !std::holds_alternative<semantic::NeverTy>(type)) {
-        slot = createTemporary(result_type);
+        TypeId value_type = types_.valueType(result_type);
+        if (isScalarType(value_type)) {
+            uses_phi = true;
+            phi_type = value_type;
+        } else {
+            slot = createTemporary(result_type);
+        }
     }
     BlockId body_block = builder_.createBlock(ir_function_);
-    loops_.emplace(id, LoopContext{body_block, std::nullopt, slot});
+    loops_.emplace(id, LoopContext{body_block, std::nullopt, slot, uses_phi, phi_type, {}});
     builder_.emitBr(body_block);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(ir_function_, body_block);
@@ -895,6 +934,13 @@ BodyResult FunctionLowering::lowerLoop(const ast::LoopExpression& expression) {
         return {false, std::nullopt};
     }
     builder_.positionAtEnd(ir_function_, *finished.exit);
+    if (finished.uses_phi) {
+        IrBuilder::requireIr(!finished.break_values.empty(), "loop exit has no break values");
+        if (finished.break_values.size() == 1) {
+            return {true, finished.break_values.front().value};
+        }
+        return {true, builder_.emitPhi(*finished.result_value_type, finished.break_values)};
+    }
     if (finished.result_slot) {
         return {true, loadPlace(*finished.result_slot)};
     }
@@ -914,7 +960,7 @@ BodyResult FunctionLowering::lowerWhile(const ast::WhileExpression& expression) 
     semantic::LoopId id = body_.loop_ids.at(&expression);
     BlockId body_block = builder_.createBlock(ir_function_);
     BlockId exit_block = builder_.createBlock(ir_function_);
-    loops_.emplace(id, LoopContext{condition_block, exit_block, std::nullopt});
+    loops_.emplace(id, LoopContext{condition_block, exit_block, std::nullopt, false, std::nullopt, {}});
     builder_.emitCondBr(*condition.value, body_block, exit_block);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(ir_function_, body_block);
@@ -939,7 +985,10 @@ BodyResult FunctionLowering::lowerBreak(const ast::BreakExpression& expression) 
         value = result.value;
     }
     auto& context = loops_.at(target);
-    if (context.result_slot) {
+    if (context.uses_phi) {
+        IrBuilder::requireIr(value.has_value(), "break has no loop result value");
+        context.break_values.push_back(PhiIncoming{*value, builder_.currentBlock()});
+    } else if (context.result_slot) {
         IrBuilder::requireIr(value.has_value(), "break has no loop result value");
         storePlace(*context.result_slot, *value);
     } else {
@@ -1022,27 +1071,26 @@ void FunctionLowering::fillRepeatedArray(const Place& array, Operand element, ui
         return;
     }
     TypeId i32 = module_.types.i32();
-    auto counter_align = static_cast<uint8_t>(layout_.layoutOf(i32).alignment);
     Operand zero = builder_.constantInt(i32, 0);
     Operand one = builder_.constantInt(i32, 1);
     Operand limit = builder_.constantInt(i32, length);
-    Operand counter = builder_.emitEntryAlloca(i32, counter_align);
-    builder_.emitStore(zero, counter, counter_align);
+    BlockId preheader = builder_.currentBlock();
     BlockId header = builder_.createBlock(ir_function_);
     BlockId body = builder_.createBlock(ir_function_);
     BlockId done = builder_.createBlock(ir_function_);
     builder_.emitBr(header);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(ir_function_, header);
-    Operand index = builder_.emitLoad(i32, counter, counter_align);
+    Operand index = builder_.emitPhi(i32, {PhiIncoming{zero, preheader}});
     Operand condition = builder_.emitICmp(Predicate::Ult, index, limit);
     builder_.emitCondBr(condition, body, done);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(ir_function_, body);
     storePlace(arrayElementPlace(array, index), element);
     Operand next = builder_.emitBinary(OpCode::Add, index, one);
-    builder_.emitStore(next, counter, counter_align);
+    BlockId latch = builder_.currentBlock();
     builder_.emitBr(header);
+    builder_.addPhiIncoming(index, header, next, latch);
     builder_.clearInsertionPoint();
     builder_.positionAtEnd(ir_function_, done);
 }
@@ -1384,6 +1432,20 @@ BodyResult FunctionLowering::lowerEquality(const ast::BinaryExpression& expressi
     IrBuilder::requireIr(plan_it != body_.binary_operations.end(), "equality expression has no semantic plan");
     const auto& plan = plan_it->second;
     IrBuilder::requireIr(plan.left.source_type == plan.right.source_type, "equality operands have different semantic types");
+    if (std::holds_alternative<semantic::PrimaryTy>(model_.typeContext().get(plan.left.source_type))) {
+        BodyResult left = lowerExpr(*expression.lhs_operand);
+        if (!left.reaches_end) {
+            return left;
+        }
+        IrBuilder::requireIr(left.value.has_value(), "equality left operand has no runtime value");
+        BodyResult right = lowerExpr(*expression.rhs_operand);
+        if (!right.reaches_end) {
+            return right;
+        }
+        IrBuilder::requireIr(right.value.has_value(), "equality right operand has no runtime value");
+        Predicate pred = expression.op == ast::BinaryOperator::Equal ? Predicate::Eq : Predicate::Ne;
+        return {true, builder_.emitICmp(pred, *left.value, *right.value)};
+    }
     auto left = lowerEqualityOperand(*expression.lhs_operand, plan.left);
     if (!left) {
         return {false, std::nullopt};

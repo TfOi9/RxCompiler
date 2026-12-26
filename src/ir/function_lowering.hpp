@@ -53,6 +53,9 @@ struct LoopContext {
     BlockId continue_target;
     std::optional<BlockId> exit;
     std::optional<Place> result_slot;
+    bool uses_phi = false;
+    std::optional<TypeId> result_value_type;
+    std::vector<PhiIncoming> break_values;
 };
 
 struct VecSlots {
@@ -107,6 +110,7 @@ private:
 
     Operand loadPlace(const Place& place);
     void storePlace(const Place& place, Operand value);
+    bool isScalarType(TypeId type) const;
     Place createTemporary(semantic::TyId type);
     std::optional<Place> lowerPlace(const ast::Expression& expression);
     std::optional<PlaceCursor> lowerPlaceBase(const ast::Expression& expression, BaseMode mode);
