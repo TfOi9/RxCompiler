@@ -1,6 +1,7 @@
 #include "codegen/rv32_backend.hpp"
 #include "frontend/parser.hpp"
 #include "ir/module_lowering.hpp"
+#include "ir/opt/mem2reg.hpp"
 #include "ir/printer.hpp"
 #include "ir/verifier.hpp"
 #include "semantic/semantic.hpp"
@@ -35,6 +36,7 @@ int main(int argc, char** argv) {
         ir::Module module;
         ir::ModuleLowering lowering(*result.model, module);
         lowering.lower();
+        ir::opt::runMem2Reg(module);
         ir::IrVerifier verifier(module);
         auto errors = verifier.verify();
         if (!errors.empty()) {

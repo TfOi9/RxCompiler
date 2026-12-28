@@ -23,24 +23,32 @@ std::variant<ArgumentRegister, StackArgument> CallLayout::argument(size_t index)
     return StackArgument{stackBytes(index)};
 }
 
-FrameLayout::FrameLayout(const MachineFunction& function) {
+FrameLayout::FrameLayout(const MachineFunction& function, const RegAllocResult& alloc) {
     bool has_calls = false;
-    for (const auto& block: function.blocks) {
+    for (size_t block_idx: alloc.block_order) {
+        const auto& block = function.blocks.at(block_idx);
         for (const auto& inst: block.instructions) {
             if (const auto* call = std::get_if<Call>(&inst)) {
                 has_calls = true;
                 size_ = std::max(size_, CallLayout::stackBytes(call->arguments.size()));
-            } else if (const auto* copy = std::get_if<MemCopy>(&inst); copy && copy->usesLibraryCall()) {
+            } else if (const auto* copy = std::get_if<MemCopy>(&inst);
+                       copy && copy->bytes > 0 && copy->usesLibraryCall()) {
                 has_calls = true;
             }
         }
     }
-    for (const auto& object: function.objects) {
-        objects_.push_back(allocate(object.size, object.alignment));
-    }
-    spill_base_ = allocate(function.register_count * uint64_t{4}, 4);
     if (has_calls) {
         return_address_ = allocate(4, 4);
+    }
+    callee_saved_.reserve(alloc.used_callee_saved.size());
+    for (size_t i = 0; i < alloc.used_callee_saved.size(); i++) {
+        callee_saved_.push_back(allocate(4, 4));
+    }
+    if (alloc.spill_slot_count > 0) {
+        spill_base_ = allocate(uint64_t{alloc.spill_slot_count} * 4, 4);
+    }
+    for (const auto& object: function.objects) {
+        objects_.push_back(allocate(object.size, object.alignment));
     }
     allocate(0, 16);
 }
@@ -62,8 +70,12 @@ uint32_t FrameLayout::objectOffset(FrameIndex index) const {
     return objects_.at(index.id);
 }
 
-uint32_t FrameLayout::spillOffset(VReg reg) const {
-    return static_cast<uint32_t>(spill_base_ + reg.id * 4);
+uint32_t FrameLayout::spillSlotOffset(uint32_t slot) const {
+    return static_cast<uint32_t>(spill_base_ + uint64_t{slot} * 4);
+}
+
+uint32_t FrameLayout::calleeSavedOffset(size_t index) const {
+    return callee_saved_.at(index);
 }
 
 uint32_t FrameLayout::size() const {
